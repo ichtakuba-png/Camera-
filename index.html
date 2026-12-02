@@ -1,0 +1,579 @@
+
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI CAMERA AUTO PRO</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;background:#050b14;color:#eaf5ff;
+  font-family:Arial,sans-serif;padding:14px
+}
+header{text-align:center;padding:12px}
+header h1{
+  margin:0;color:#00eaff;font-size:25px;
+  letter-spacing:2px
+}
+header p{color:#829bb5;font-size:12px}
+
+.panel{
+  background:#0c1929;border:1px solid #1b354d;
+  border-radius:16px;padding:14px;margin-bottom:14px
+}
+.statusrow{
+  display:flex;justify-content:space-between;
+  align-items:center;gap:10px;margin-bottom:12px
+}
+.status{
+  color:#00ff9d;font-weight:bold;font-size:13px
+}
+.camera{
+  position:relative;width:100%;aspect-ratio:4/3;
+  background:#000;border-radius:12px;overflow:hidden
+}
+video{
+  position:absolute;width:100%;height:100%;
+  inset:0;object-fit:contain
+}
+canvas{
+  position:absolute;width:100%;height:100%;
+  inset:0;pointer-events:none
+}
+.stats{
+  display:grid;grid-template-columns:repeat(2,1fr);
+  gap:10px;margin-top:12px
+}
+.stat{
+  background:#06111e;border:1px solid #1a344d;
+  border-radius:10px;padding:12px
+}
+.stat small{color:#829bb5;font-size:12px}
+.stat strong{
+  display:block;color:#00eaff;
+  font-size:23px;margin-top:7px
+}
+.buttons{
+  display:grid;grid-template-columns:1fr 1fr;
+  gap:9px
+}
+button{
+  border:0;border-radius:10px;padding:13px 8px;
+  font-size:14px;font-weight:bold;cursor:pointer
+}
+.primary{background:#00eaff;color:#00121c}
+.secondary{background:#20364c;color:#fff}
+.warning{background:#ffb52e;color:#211500}
+.danger{background:#ff3655;color:#fff}
+button:active{transform:scale(.97)}
+.legend{
+  display:flex;justify-content:space-around;
+  font-size:13px;padding:12px 0
+}
+.green{color:#00ff9d}
+.red{color:#ff405c}
+.log{
+  height:120px;overflow:auto;font-size:12px;
+  color:#91abc5;line-height:1.8
+}
+.note{font-size:11px;color:#728ba4;line-height:1.6}
+</style>
+</head>
+
+<body>
+
+<header>
+  <h1>AI CAMERA PRO</h1>
+  <p>PERSON DETECTION · MOTION TRACKING</p>
+</header>
+
+<div class="panel">
+  <div class="statusrow">
+    <b>CAMERA SYSTEM</b>
+    <span class="status" id="status">ĐANG KHỞI ĐỘNG</span>
+  </div>
+
+  <div class="camera">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div class="legend">
+    <span class="green">■ ĐỨNG YÊN</span>
+    <span class="red">■ DI CHUYỂN</span>
+  </div>
+
+  <div class="stats">
+    <div class="stat">
+      <small>NGƯỜI ĐƯỢC PHÁT HIỆN</small>
+      <strong id="people">0</strong>
+    </div>
+    <div class="stat">
+      <small>ĐANG DI CHUYỂN</small>
+      <strong id="moving">0</strong>
+    </div>
+    <div class="stat">
+      <small>TỌA ĐỘ X</small>
+      <strong id="posx">---</strong>
+    </div>
+    <div class="stat">
+      <small>TỌA ĐỘ Y</small>
+      <strong id="posy">---</strong>
+    </div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="buttons">
+    <button class="primary" onclick="startCamera()">
+      📷 BẬT CAMERA
+    </button>
+    <button class="danger" onclick="stopCamera()">
+      ■ TẮT CAMERA
+    </button>
+    <button class="warning" onclick="toggleAlarm()">
+      🔔 CHUÔNG <span id="alarmState">BẬT</span>
+    </button>
+    <button class="secondary" onclick="switchCamera()">
+      🔄 ĐỔI CAMERA
+    </button>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="statusrow">
+    <b>📡 NHẬT KÝ AI</b>
+    <button class="secondary" onclick="clearLog()">XÓA</button>
+  </div>
+  <div class="log" id="log">Đang chuẩn bị camera...</div>
+</div>
+
+<p class="note">
+  Camera cần quyền truy cập và kết nối Internet để tải mô hình AI.
+  Hình ảnh được xử lý trong trình duyệt, không tự gửi video lên máy chủ.
+  Tọa độ là vị trí trong khung hình, không phải GPS.
+</p>
+
+<script>
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+const statusEl = document.getElementById("status");
+
+let model = null;
+let stream = null;
+let running = false;
+let loading = false;
+let alarmEnabled = true;
+let facingMode = "environment";
+
+let audioCtx = null;
+let lastAlarm = 0;
+let lastLog = 0;
+let previousPeople = [];
+let nextId = 1;
+
+function setStatus(text){
+  statusEl.textContent = text;
+}
+
+function logMessage(text){
+  const log = document.getElementById("log");
+  const time = new Date().toLocaleTimeString();
+
+  log.innerHTML =
+    "[" + time + "] " + text + "<br>" + log.innerHTML;
+}
+
+function clearLog(){
+  document.getElementById("log").innerHTML = "";
+}
+
+async function loadAI(){
+  if(model) return;
+
+  setStatus("ĐANG TẢI AI...");
+
+  await tf.ready();
+
+  model = await cocoSsd.load({
+    base: "lite_mobilenet_v2"
+  });
+
+  logMessage("Mô hình AI đã sẵn sàng.");
+}
+
+async function startCamera(){
+  if(running || loading) return;
+
+  loading = true;
+
+  try{
+    if(!navigator.mediaDevices ||
+       !navigator.mediaDevices.getUserMedia){
+      throw new Error("Trình duyệt không hỗ trợ camera");
+    }
+
+    setStatus("ĐANG XIN QUYỀN CAMERA...");
+
+    // Dừng camera cũ nếu có
+    if(stream){
+      stream.getTracks().forEach(track=>track.stop());
+      stream = null;
+    }
+
+    stream = await navigator.mediaDevices.getUserMedia({
+      video:{
+        facingMode:{ideal:facingMode},
+        width:{ideal:1280},
+        height:{ideal:720}
+      },
+      audio:false
+    });
+
+    video.srcObject = stream;
+
+    await new Promise(resolve=>{
+      if(video.readyState >= 1){
+        resolve();
+      }else{
+        video.onloadedmetadata = resolve;
+      }
+    });
+
+    await video.play();
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    await loadAI();
+
+    previousPeople = [];
+    running = true;
+
+    setStatus("CAMERA ĐANG QUÉT");
+    logMessage("Camera thật đã bật.");
+
+    detectLoop();
+
+  }catch(error){
+    setStatus("LỖI CAMERA");
+    logMessage("Lỗi: " + error.message);
+
+    alert(
+      "Không bật được camera.\n\n" +
+      "Hãy cấp quyền camera và mở trang bằng HTTPS hoặc localhost."
+    );
+
+  }finally{
+    loading = false;
+  }
+}
+
+function stopCamera(){
+  running = false;
+
+  if(stream){
+    stream.getTracks().forEach(track=>track.stop());
+    stream = null;
+  }
+
+  video.srcObject = null;
+
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  previousPeople = [];
+
+  document.getElementById("people").textContent = "0";
+  document.getElementById("moving").textContent = "0";
+  document.getElementById("posx").textContent = "---";
+  document.getElementById("posy").textContent = "---";
+
+  setStatus("CAMERA ĐÃ TẮT");
+  logMessage("Camera đã tắt.");
+}
+
+async function switchCamera(){
+  facingMode =
+    facingMode === "environment"
+    ? "user"
+    : "environment";
+
+  const wasRunning = running;
+
+  stopCamera();
+
+  if(wasRunning){
+    await startCamera();
+  }
+}
+
+function toggleAlarm(){
+  alarmEnabled = !alarmEnabled;
+
+  document.getElementById("alarmState").textContent =
+    alarmEnabled ? "BẬT" : "TẮT";
+
+  logMessage(
+    alarmEnabled
+    ? "Đã bật chuông cảnh báo."
+    : "Đã tắt chuông cảnh báo."
+  );
+}
+
+function playAlarm(){
+  if(!alarmEnabled) return;
+
+  const now = Date.now();
+
+  if(now-lastAlarm < 1800) return;
+
+  lastAlarm = now;
+
+  try{
+    audioCtx = audioCtx ||
+      new (window.AudioContext || window.webkitAudioContext)();
+
+    if(audioCtx.state === "suspended"){
+      audioCtx.resume();
+    }
+
+    const oscillator = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+
+    oscillator.type = "sine";
+    oscillator.frequency.value = 880;
+
+    gain.gain.setValueAtTime(
+      0.15,audioCtx.currentTime
+    );
+
+    gain.gain.exponentialRampToValueAtTime(
+      0.001,audioCtx.currentTime+0.35
+    );
+
+    oscillator.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    oscillator.start();
+    oscillator.stop(audioCtx.currentTime+0.35);
+
+  }catch(error){
+    console.log(error);
+  }
+}
+
+function getCenter(box){
+  return {
+    x:box[0]+box[2]/2,
+    y:box[1]+box[3]/2
+  };
+}
+
+function distance(a,b){
+  const dx=a.x-b.x;
+  const dy=a.y-b.y;
+
+  return Math.sqrt(dx*dx+dy*dy);
+}
+
+function matchPerson(box){
+  const center=getCenter(box);
+
+  let best=null;
+  let bestDistance=Infinity;
+
+  for(const old of previousPeople){
+    if(old.used) continue;
+
+    const d=distance(center,old);
+
+    if(d<bestDistance){
+      bestDistance=d;
+      best=old;
+    }
+  }
+
+  const threshold=Math.max(
+    canvas.width,canvas.height
+  )*0.12;
+
+  if(best && bestDistance<threshold){
+    best.used=true;
+
+    const movementThreshold=Math.max(
+      canvas.width,canvas.height
+    )*0.012;
+
+    return {
+      id:best.id,
+      x:center.x,
+      y:center.y,
+      moving:bestDistance>movementThreshold
+    };
+  }
+
+  return {
+    id:nextId++,
+    x:center.x,
+    y:center.y,
+    moving:false
+  };
+}
+
+function drawPerson(person,track){
+  const box=person.bbox;
+
+  const x=box[0];
+  const y=box[1];
+  const w=box[2];
+  const h=box[3];
+
+  const color=track.moving
+    ? "#ff304f"
+    : "#00ff8c";
+
+  ctx.strokeStyle=color;
+  ctx.lineWidth=4;
+
+  ctx.strokeRect(x,y,w,h);
+
+  // Nhãn phía trên khung
+  const label=track.moving
+    ? "MOVING"
+    : "STATIONARY";
+
+  ctx.font="bold 18px Arial";
+
+  const labelWidth=ctx.measureText(label).width+16;
+  const labelY=Math.max(0,y-30);
+
+  ctx.fillStyle=color;
+
+  ctx.fillRect(
+    x,labelY,labelWidth,27
+  );
+
+  ctx.fillStyle="#001018";
+
+  ctx.fillText(
+    label,x+8,labelY+19
+  );
+
+  // Độ tin cậy
+  ctx.font="14px Arial";
+  ctx.fillStyle="#ffffff";
+
+  ctx.fillText(
+    Math.round(person.score*100)+"%",
+    x+5,y+20
+  );
+}
+
+async function detectLoop(){
+  if(!running || !model) return;
+
+  try{
+    const predictions=await model.detect(video);
+
+    ctx.clearRect(
+      0,0,canvas.width,canvas.height
+    );
+
+    const people=predictions.filter(person=>
+      person.class==="person" &&
+      person.score>=0.55
+    );
+
+    previousPeople.forEach(person=>{
+      person.used=false;
+    });
+
+    let movingCount=0;
+    const currentPeople=[];
+
+    for(const person of people){
+      const track=matchPerson(person.bbox);
+
+      if(track.moving){
+        movingCount++;
+      }
+
+      drawPerson(person,track);
+
+      currentPeople.push({
+        id:track.id,
+        x:track.x,
+        y:track.y
+      });
+    }
+
+    previousPeople=currentPeople;
+
+    document.getElementById("people").textContent=
+      people.length;
+
+    document.getElementById("moving").textContent=
+      movingCount;
+
+    if(people.length>0){
+      const first=people[0];
+      const center=getCenter(first.bbox);
+
+      document.getElementById("posx").textContent=
+        Math.round(center.x);
+
+      document.getElementById("posy").textContent=
+        Math.round(center.y);
+    }else{
+      document.getElementById("posx").textContent="---";
+      document.getElementById("posy").textContent="---";
+    }
+
+    if(movingCount>0){
+      setStatus("⚠ PHÁT HIỆN CHUYỂN ĐỘNG");
+
+      playAlarm();
+
+      if(Date.now()-lastLog>3000){
+        logMessage(
+          "Phát hiện " + movingCount +
+          " người đang di chuyển."
+        );
+
+        lastLog=Date.now();
+      }
+
+    }else{
+      setStatus("AI ĐANG QUÉT");
+    }
+
+  }catch(error){
+    console.error(error);
+  }
+
+  if(running){
+    setTimeout(detectLoop,100);
+  }
+}
+
+// Tự bật camera khi mở trang
+window.addEventListener("load",()=>{
+  startCamera();
+});
+
+// Tự dừng camera khi rời trang
+window.addEventListener("pagehide",()=>{
+  stopCamera();
+});
+</script>
+
+</body>
+      </html>
+      
